@@ -928,130 +928,106 @@ function collectSelectedColors() {
         if (!v.startsWith("#")) v = "#" + v;
         const rgb = hexToRgb(v);
         if (rgb) {
-            hexColors.push({ hex: v.toUpperCase(), rgb });
+            hexColors.push({ hex: v.toUpperCase(), rgb, w: 1 });
         }
     }
     return hexColors;
 }
 
-function computeColorScore(pokeColorsHex, queryColors, mode) {
+function weightedAverageRgb(list, weights) {
+    let r = 0, g = 0, b = 0, total = 0;
+    for (let i = 0; i < list.length; i++) {
+        const w = typeof weights[i] === "number" ? weights[i] : 1;
+        r += list[i][0] * w;
+        g += list[i][1] * w;
+        b += list[i][2] * w;
+        total += w;
+    }
+    if (!total) return averageRgb(list);
+    return [r / total, g / total, b / total];
+}
+
+function computeColorScore(pokeColorsHex, queryColors, mode, pokeMain, pokeRatios) {
     if (!pokeColorsHex || !pokeColorsHex.length || !queryColors.length) return Infinity;
 
-    const pokeRgbList = pokeColorsHex
-        .map((h) => hexToRgb(h))
-        .filter((c) => c);
-
+    const pokeRgbList = [];
+    const ratios = [];
+    for (let i = 0; i < pokeColorsHex.length; i++) {
+        const rgb = hexToRgb(pokeColorsHex[i]);
+        if (rgb) {
+            pokeRgbList.push(rgb);
+            ratios.push(
+                pokeRatios && typeof pokeRatios[i] === "number" ? pokeRatios[i] : 0.2,
+            );
+        }
+    }
     if (!pokeRgbList.length) return Infinity;
 
-    // 1. 预处理查询颜色
-    const queryColorsData = queryColors.map(qc => {
-        const r = qc.rgb[0], g = qc.rgb[1], b = qc.rgb[2];
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        const sat = max - min;
-        // 适度增加饱和度权重 (1.0 ~ 4.0)
-        const weight = 1.0 + (sat / 255) * 3.0; 
-        const hue = getHue(r, g, b, max, min);
-        // 恢复稳定的灰色阈值
-        const isGrey = sat < 18;
-        return { ...qc, weight, sat, hue, isGrey };
-    });
+    const queryRgbList = queryColors.map((c) => c.rgb);
+    const queryWeights = queryColors.map((c) => (typeof c.w === "number" ? c.w : 1));
+    const mainRgb = hexToRgb(pokeMain) || pokeRgbList[0];
 
-    // 2. 预处理宝可梦颜色
-    const pokeColorsData = pokeRgbList.map(pc => {
-        const r = pc[0], g = pc[1], b = pc[2];
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        const sat = max - min;
-        const hue = getHue(r, g, b, max, min);
-        const isGrey = sat < 18;
-        return { rgb: pc, sat, hue, isGrey };
-    });
+    // 主体色：查询色里只要有一个接近它，就算命中
+    let mainDist = Infinity;
+    for (const q of queryRgbList) {
+        const d = colorDistanceSq(q, mainRgb);
+        if (d < mainDist) mainDist = d;
+    }
+
+    // 单色查询直接按主体色排序，避免被少量辅色干扰
+    if (queryRgbList.length === 1) return mainDist;
+
+    // 反向：按色卡实际占比加权，小面积眼睛高光不会拉高整体分数
+    let reverseSum = 0;
+    let reverseWeight = 0;
+    for (let i = 0; i < pokeRgbList.length; i++) {
+        let best = Infinity;
+        for (const q of queryRgbList) {
+            const d = colorDistanceSq(q, pokeRgbList[i]);
+            if (d < best) best = d;
+        }
+        reverseSum += best * ratios[i];
+        reverseWeight += ratios[i];
+    }
+    const reverse = reverseWeight ? reverseSum / reverseWeight : 0;
 
     if (mode === "average") {
-        const qAvg = averageRgb(queryColors.map((c) => c.rgb));
-        const pAvg = averageRgb(pokeRgbList);
-        return colorDistanceSq(qAvg, pAvg);
+        const qAvg = weightedAverageRgb(queryRgbList, queryWeights);
+        const pAvg = weightedAverageRgb(pokeRgbList, ratios);
+        return mainDist * 0.6 + colorDistanceSq(qAvg, pAvg) + reverse * 0.3;
     }
 
     if (mode === "any") {
         let best = Infinity;
-        for (const qc of queryColorsData) {
-            for (const pc of pokeColorsData) {
-                const d = colorDistanceSq(qc.rgb, pc.rgb) / qc.weight;
+        for (const q of queryRgbList) {
+            for (const p of pokeRgbList) {
+                const d = colorDistanceSq(q, p);
                 if (d < best) best = d;
             }
         }
-        return best;
+        return mainDist * 0.6 + best + reverse * 0.3;
     }
 
-    // 默认模式：综合匹配评分
-    let totalForwardDist = 0;
-    const matchedPokeIndices = new Set();
-
-    // 正向匹配：每一个查询颜色都要在宝可梦身上找到最接近的颜色
-    for (const qc of queryColorsData) {
-        let bestDist = Infinity;
-        let bestIdx = -1;
-
-        for (let i = 0; i < pokeColorsData.length; i++) {
-            const pc = pokeColorsData[i];
-            const d = colorDistanceSq(qc.rgb, pc.rgb);
-            if (d < bestDist) {
-                bestDist = d;
-                bestIdx = i;
-            }
+    // 综合：查询色覆盖率加权 + 色卡占比过低的颜色惩罚
+    const basePenalty = 100000 / Math.max(2, queryRgbList.length);
+    let forward = 0;
+    for (let i = 0; i < queryRgbList.length; i++) {
+        let best = Infinity;
+        let bestIdx = 0;
+        for (let j = 0; j < pokeRgbList.length; j++) {
+            const d = colorDistanceSq(queryRgbList[i], pokeRgbList[j]);
+            if (d < best) { best = d; bestIdx = j; }
         }
-
-        if (bestIdx !== -1) {
-            totalForwardDist += bestDist * qc.weight;
-            matchedPokeIndices.add(bestIdx);
+        const ratio = ratios[bestIdx];
+        let coveragePenalty = 0;
+        if (ratio < 0.15) {
+            const t = (0.15 - ratio) / 0.15;
+            coveragePenalty = t * t * basePenalty;
         }
+        forward += (best + coveragePenalty) * queryWeights[i];
     }
 
-    // 3. 柔性色相覆盖率检查 (Soft Hue Coverage)
-    // 解决“硬性过滤”导致的色差误杀问题
-    let coveragePenalty = 0;
-    for (const qc of queryColorsData) {
-        if (qc.isGrey) continue;
-
-        // 找到宝可梦身上色相最接近的鲜艳颜色
-        let minHueDiff = 180;
-        let hasVibrantPokeColor = false;
-        
-        for (const pc of pokeColorsData) {
-            if (pc.isGrey) continue;
-            hasVibrantPokeColor = true;
-            let dh = Math.abs(qc.hue - pc.hue);
-            if (dh > 180) dh = 360 - dh;
-            if (dh < minHueDiff) minHueDiff = dh;
-        }
-
-        // 如果宝可梦根本没有鲜艳色，或者最接近的色相也超过 45 度（不同色系）
-        if (!hasVibrantPokeColor || minHueDiff > 45) {
-            // 惩罚与查询色的饱和度成正比
-            coveragePenalty += (qc.sat * 200) + (minHueDiff * 100);
-        }
-    }
-
-    // 4. 反向匹配惩罚：宝可梦身上多出来的“不匹配”颜色
-    let reversePenalty = 0;
-    for (let i = 0; i < pokeColorsData.length; i++) {
-        if (matchedPokeIndices.has(i)) continue;
-
-        const pc = pokeColorsData[i];
-        let minQueryDist = Infinity;
-        for (const qc of queryColorsData) {
-            const d = colorDistanceSq(qc.rgb, pc.rgb);
-            if (d < minQueryDist) minQueryDist = d;
-        }
-        
-        if (minQueryDist !== Infinity) {
-            // 宝可梦多出来的颜色如果是鲜艳的，且距离所有查询色都很远，惩罚加重
-            const pWeight = 1.0 + (pc.sat / 255) * 2.0;
-            reversePenalty += minQueryDist * 1.2 * pWeight;
-        }
-    }
-
-    return totalForwardDist + reversePenalty + coveragePenalty;
+    return mainDist * 0.6 + forward + reverse * 0.3;
 }
 
 function getActiveFilterSummary(filters) {
@@ -1132,7 +1108,7 @@ function renderResults(list, queryColors, mode) {
 
     const withScore = list.map((p) => ({
         poke: p,
-        score: computeColorScore(p.colors || [], queryColors, mode),
+        score: computeColorScore(p.colors || [], queryColors, mode, p.mainColor, p.colorRatios),
     }));
 
     withScore.sort((a, b) => a.score - b.score);
@@ -1811,13 +1787,14 @@ async function handleImageUpload(e) {
 
         // 1. 模拟多次提取和搜索
         for (let i = 0; i < ITERATIONS; i++) {
-            const hexColors = await extractColorsFromImage(file);
-            const queryColors = hexColors.map(h => ({ hex: h, rgb: hexToRgb(h) }));
+            const extracted = await extractColorsFromImage(file);
+            const hexColors = extracted.colors;
+            const queryColors = hexColors.map((h, i) => ({ hex: h, rgb: hexToRgb(h), w: extracted.weights[i] }));
             
             // 计算当前色组下的所有评分
             const scored = baseFilteredPokemon.map(p => ({
                 p,
-                score: computeColorScore(p.colors, queryColors, matchModeSelect.value)
+                score: computeColorScore(p.colors, queryColors, matchModeSelect.value, p.mainColor, p.colorRatios)
             })).sort((a, b) => a.score - b.score);
             
             // 记录本轮前 60 名
@@ -1951,7 +1928,7 @@ function extractColorsFromImage(file) {
                 }
                 
                 if (pixels.length === 0) {
-                    resolve([]);
+                    resolve({ colors: [], weights: [] });
                     return;
                 }
                 
@@ -1966,8 +1943,27 @@ function extractColorsFromImage(file) {
                     const b = Math.round(rgb[2]).toString(16).padStart(2, '0');
                     return `#${r}${g}${b}`.toUpperCase();
                 });
-                
-                resolve(hexColors);
+
+                // 每个提取色在原图中的占比，用于覆盖率加权
+                const centers = result.map(rgb => [
+                    Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])
+                ]);
+                const counts = new Array(centers.length).fill(0);
+                for (const p of pixels) {
+                    let best = Infinity;
+                    let bestIdx = 0;
+                    for (let i = 0; i < centers.length; i++) {
+                        const dr = p[0] - centers[i][0];
+                        const dg = p[1] - centers[i][1];
+                        const db = p[2] - centers[i][2];
+                        const d = dr * dr + dg * dg + db * db;
+                        if (d < best) { best = d; bestIdx = i; }
+                    }
+                    counts[bestIdx]++;
+                }
+                const weights = counts.map(c => c / pixels.length);
+
+                resolve({ colors: hexColors, weights });
             };
             img.onerror = reject;
             img.src = event.target.result;
